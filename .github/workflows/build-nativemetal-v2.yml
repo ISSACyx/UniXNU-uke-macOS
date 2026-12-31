@@ -23,6 +23,7 @@ permissions:
 
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
 

@@ -55,11 +55,30 @@ jobs:
         run: |
           set -eo pipefail
           cd "$HOME/rom"
+          test "$PWD" = "$HOME/rom"
+          test -s "$HOME/report/manifest.xml"
+          df -h / /mnt
+          free -h
+          if ! mountpoint -q /mnt || [ "$(df -BG --output=avail /mnt | tail -1 | tr -dc 0-9)" -lt 15 ]; then
+            # Only discard disposable prebuilt Git history after source checkout.
+            find .repo/project-objects -path '*/prebuilts/*/objects/pack/*.pack' -type f -size +100M -print -delete
+          fi
+          swap=/mnt/uke-ci.swap
+          test "$(df -BG --output=avail /mnt | tail -1 | tr -dc 0-9)" -ge 15
+          sudo fallocate -l 10G "$swap"
+          sudo chmod 600 "$swap"
+          sudo mkswap "$swap"
+          sudo swapon "$swap"
+          (while true; do date -u; free -m; df -h /; sleep 90; done) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          export GOMAXPROCS=2 GOMEMLIMIT=9GiB GOGC=50
           export ALLOW_MISSING_DEPENDENCIES=true
           export BUILD_USERNAME=ci BUILD_HOSTNAME=linux
           source build/envsetup.sh
           lunch twrp_uke-ap2a-eng
-          m recoveryimage -j4 2>&1 | tee "$HOME/build.log"
+          renice 8 -p "$$"
+          m recoveryimage -j2 2>&1 | tee "$HOME/build.log"
           cp out/target/product/uke/recovery.img "$HOME/report/experimental-recovery.bin"
           python3 - <<'PY'
           import os,struct,hashlib,pathlib

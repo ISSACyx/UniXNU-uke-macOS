@@ -58,7 +58,7 @@ jobs:
           export ALLOW_MISSING_DEPENDENCIES=true
           export BUILD_USERNAME=ci BUILD_HOSTNAME=linux
           source build/envsetup.sh
-          lunch twrp_uke-eng
+          lunch twrp_uke-trunk_staging-eng
           m recoveryimage -j4 2>&1 | tee "$HOME/build.log"
           cp out/target/product/uke/recovery.img "$HOME/report/experimental-recovery.bin"
           python3 - <<'PY'

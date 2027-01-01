@@ -1,0 +1,83 @@
+name: Uke recovery compile check
+on:
+  push:
+    branches: [pad7-recovery-lab]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: uke-recovery-compile
+  cancel-in-progress: false
+jobs:
+  recovery:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 310
+    steps:
+      - name: Prepare ephemeral Linux build host
+        run: |
+          set -eo pipefail
+          test "$GITHUB_REPOSITORY" = ISSACyx/UniXNU-uke-macOS
+          test "${RUNNER_ENVIRONMENT:-github-hosted}" = github-hosted
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bc bison build-essential curl flex g++-multilib git gnupg gperf libncurses-dev lib32z1-dev libelf-dev liblz4-tool libssl-dev libxml2-utils lzop python3 python-is-python3 rsync unzip xsltproc zip zlib1g-dev
+          mkdir -p "$HOME/bin" "$HOME/rom" "$HOME/report"
+          curl -fsSL --retry 3 https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          git config --global user.name "Uke compile check"
+          git config --global user.email "actions@users.noreply.github.com"
+          git config --global http.version HTTP/1.1
+          df -h /
+          test "$(df -BG --output=avail / | tail -1 | tr -dc 0-9)" -ge 65
+      - name: Fetch public source only
+        run: |
+          set -eo pipefail
+          cd "$HOME/rom"
+          export PATH="$HOME/bin:$PATH"
+          repo init -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b twrp-14.1 --depth=1 --no-clone-bundle --no-tags
+          git -C .repo/manifests rev-parse HEAD
+          repo sync -c -j6 --no-tags --no-clone-bundle --optimized-fetch --retry-fetches=2 --fail-fast || repo sync -c -j3 --no-tags --no-clone-bundle --retry-fetches=2
+          repo manifest -r -o "$HOME/report/manifest.xml"
+          git clone --depth 1 --branch twrp-14.1 https://github.com/xiaomi-uke/android_device_xiaomi_uke-recovery device/xiaomi/uke
+          cd device/xiaomi/uke
+          test "$(git rev-parse HEAD)" = d037467a1643d64979337ad79267c8b8f2e4ca17
+          sed -i 's/9126805504/11274289152/;s/9122611200/11263803392/;s/^BOARD_QTI_DYNAMIC_PARTITIONS_PARTITION_LIST := .*/BOARD_QTI_DYNAMIC_PARTITIONS_PARTITION_LIST := odm product system system_dlkm system_ext vendor vendor_dlkm mi_ext mi_product/;s/^TW_LOAD_VENDOR_MODULES := .*/TW_LOAD_VENDOR_MODULES := "miev.ko aw8697-haptic.ko i2c-msm-geni.ko metis.ko panel_event_notifier.ko msm_drm.ko xiaomi_touch.ko qti_battery_charger.ko nt36532_touch.ko si_haptic.ko spi-msm-geni.ko"/' BoardConfig.mk
+          sed -i '/^on early-init$/,+2d' recovery/root/init.recovery.qcom.rc
+          sed -i 's/ro.adb.secure=0/ro.adb.secure=1/' system.prop
+          sed -i '\|^/dev/block/|d' recovery/root/system/etc/recovery.fstab
+          sed -i 's/^\([[:space:]]*\)DRIVERS=.*/\1DRIVERS="miev metis panel_event_notifier msm_drm xiaomi_touch qti_battery_charger nt36532_touch"/' recovery/root/system/bin/runatboot.sh
+          grep -q '^ro.adb.secure=1' system.prop
+          ! grep -q 'write /sys/fs/selinux/enforce 0' recovery/root/init.recovery.qcom.rc
+          git diff --stat
+          df -h /
+      - name: Compile recovery only
+        run: |
+          set -eo pipefail
+          cd "$HOME/rom"
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export BUILD_USERNAME=ci BUILD_HOSTNAME=linux
+          source build/envsetup.sh
+          lunch twrp_uke-eng
+          m recoveryimage -j4 2>&1 | tee "$HOME/build.log"
+          cp out/target/product/uke/recovery.img "$HOME/report/experimental-recovery.bin"
+          python3 - <<'PY'
+          import os,struct,hashlib,pathlib
+          d=(pathlib.Path.home()/'report/experimental-recovery.bin').read_bytes()
+          assert d[:8]==b'ANDROID!' and len(d)<=104857600
+          k,r=struct.unpack_from('<II',d,8)
+          assert k==0 and r>0 and r+4096<=len(d) and struct.unpack_from('<I',d,40)[0]==4
+          print('Dedicated recovery only, NOT a fastboot boot image',len(d),r,hashlib.sha256(d).hexdigest())
+          PY
+      - name: Upload non-installable research artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-public-recovery-offline-only
+          path: ~/report/
+          retention-days: 3
+          if-no-files-found: error
+      - name: Report build status
+        if: always()
+        run: |
+          df -h /
+          if test -f "$HOME/build.log"; then grep -iE 'error:|FAILED:' "$HOME/build.log" | tail -40 || true; fi

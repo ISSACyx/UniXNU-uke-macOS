@@ -49,7 +49,14 @@ jobs:
           assert src.count(guard + target) == 1, "review updated upstream kernel rule"
           fixed = target.replace("$(KERNEL_BIN)", "$(KERNEL_BIN) | $(DEPMOD)") + guard
           mk.write_text(src.replace(guard + target, fixed))
+          # The post-install copy runs even when TW_INCLUDE_CRYPTO is unset.
+          mk = Path("bootable/recovery/prebuilt/Android.mk")
+          src = mk.read_text()
+          target = "LOCAL_MODULE := twrp_ramdisk\n"
+          assert src.count(target) == 1 and "cp $(TARGET_OUT_ETC)/task_profiles.json " in src
+          mk.write_text(src.replace(target, target + "LOCAL_REQUIRED_MODULES += task_profiles.json mke2fs.conf\n"))
           PY
+          git -C bootable/recovery diff -- prebuilt/Android.mk
           git -C vendor/twrp diff -- build/tasks/kernel.mk
           git clone --depth 1 --branch twrp-14.1 https://github.com/xiaomi-uke/android_device_xiaomi_uke-recovery device/xiaomi/uke
           cd device/xiaomi/uke

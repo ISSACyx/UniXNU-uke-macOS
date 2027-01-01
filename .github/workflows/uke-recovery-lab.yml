@@ -56,6 +56,9 @@ jobs:
           test "$(git rev-parse HEAD)" = d037467a1643d64979337ad79267c8b8f2e4ca17
           grep -q 'NEED_AIDL_NDK_PLATFORM_BACKEND' ../../../build/make/core/soong_config.mk
           printf '\nNEED_AIDL_NDK_PLATFORM_BACKEND := true\n' >> BoardConfig.mk
+          # VM startup test only. No user storage or file decryption in this build.
+          sed -i -E '/^(TW_INCLUDE_CRYPTO(_FBE)?|TW_INCLUDE_FBE_METADATA_DECRYPT|BOARD_USES_QCOM_FBE_DECRYPTION|TW_USE_FSCRYPT_POLICY|TW_INCLUDE_OMAPI)[[:space:]]*:?=/d' BoardConfig.mk twrp_uke.mk
+          if grep -Eq '^TW_INCLUDE_CRYPTO.*true' BoardConfig.mk twrp_uke.mk; then exit 1; fi
           sed -i 's/9126805504/11274289152/;s/9122611200/11263803392/;s/^BOARD_QTI_DYNAMIC_PARTITIONS_PARTITION_LIST := .*/BOARD_QTI_DYNAMIC_PARTITIONS_PARTITION_LIST := odm product system system_dlkm system_ext vendor vendor_dlkm mi_ext mi_product/;s/^TW_LOAD_VENDOR_MODULES := .*/TW_LOAD_VENDOR_MODULES := "miev.ko aw8697-haptic.ko i2c-msm-geni.ko metis.ko panel_event_notifier.ko msm_drm.ko xiaomi_touch.ko qti_battery_charger.ko nt36532_touch.ko si_haptic.ko spi-msm-geni.ko"/' BoardConfig.mk
           sed -i '/^on early-init$/,+2d' recovery/root/init.recovery.qcom.rc
           sed -i 's/ro.adb.secure=0/ro.adb.secure=1/' system.prop

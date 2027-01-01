@@ -39,6 +39,18 @@ jobs:
           git -C .repo/manifests rev-parse HEAD
           repo sync -c -j6 --no-tags --no-clone-bundle --optimized-fetch --retry-fetches=2 --fail-fast || repo sync -c -j3 --no-tags --no-clone-bundle --retry-fetches=2
           repo manifest -r -o "$HOME/report/manifest.xml"
+          # Attach the orphan prebuilt depmod recipe to its kernel target.
+          python3 - <<'PY'
+          from pathlib import Path
+          mk = Path("vendor/twrp/build/tasks/kernel.mk")
+          src = mk.read_text()
+          guard = "ifneq ($(TW_LOAD_VENDOR_MODULES),)\nifdef TARGET_PREBUILT_KERNEL\n\t$(call twrp-depmod)\nendif\nendif\n"
+          target = "$(INSTALLED_KERNEL_TARGET): $(KERNEL_BIN)\n\t$(transform-prebuilt-to-target)\n"
+          assert src.count(guard + target) == 1, "review updated upstream kernel rule"
+          fixed = target.replace("$(KERNEL_BIN)", "$(KERNEL_BIN) | $(DEPMOD)") + guard
+          mk.write_text(src.replace(guard + target, fixed))
+          PY
+          git -C vendor/twrp diff -- build/tasks/kernel.mk
           git clone --depth 1 --branch twrp-14.1 https://github.com/xiaomi-uke/android_device_xiaomi_uke-recovery device/xiaomi/uke
           cd device/xiaomi/uke
           test "$(git rev-parse HEAD)" = d037467a1643d64979337ad79267c8b8f2e4ca17

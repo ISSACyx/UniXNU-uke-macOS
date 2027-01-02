@@ -18,8 +18,8 @@ jobs:
   public-native:
     if: github.ref == 'refs/heads/pad7-recovery-host-ci' && github.repository == 'ISSACyx/UniXNU-uke-macOS' && github.event.repository.private == false
     # Ubuntu 22.04 has a 6.8 runner kernel; the unmodified host wrapper requires
-    # cgroup counters including pids.peak. Keep the newer 24.04 kernel and GCC12.
-    runs-on: ubuntu-24.04
+    # cgroup counters including pids.peak. Keep the newer 26.04 kernel and GCC12.
+    runs-on: ubuntu-26.04
     timeout-minutes: 50
     env:
       LC_ALL: C

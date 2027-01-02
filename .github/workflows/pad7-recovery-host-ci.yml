@@ -44,7 +44,7 @@ jobs:
           awk '/^MemAvailable:/{ok=($2 >= 6291456); seen++} END {exit !(seen==1 && ok)}' /proc/meminfo
           available=$(df -PB1 "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
           [[ "$available" =~ ^[0-9]+$ && "$available" -ge 8589934592 ]]
-          [[ "$(stat -fc %T "$RUNNER_TEMP")" =~ ^(ext2/3|ext2/3/4|ext4|xfs|btrfs|f2fs)$ ]]
+          case "$(stat -fc %t "$RUNNER_TEMP")" in ef53|58465342|9123683e|f2f52010) :;; *) echo 'Unreviewed scratch filesystem'; exit 1;; esac
 
       - name: Install public native host tools (runner only)
         shell: bash

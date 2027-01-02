@@ -1,0 +1,271 @@
+name: Recovery Android ARM64 pinned object checks
+
+on:
+  push:
+    branches: [pad7-recovery-arm64-ci]
+    paths:
+      - '.github/workflows/pad7-recovery-arm64-android.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pad7-recovery-arm64-android
+  cancel-in-progress: false
+
+jobs:
+  android-arm64-objects:
+    if: github.ref == 'refs/heads/pad7-recovery-arm64-ci' && github.repository == 'ISSACyx/UniXNU-uke-macOS' && github.event.repository.private == false
+    # Ubuntu 22.04 has a 6.8 runner kernel; the unmodified host wrapper requires
+    # cgroup counters including pids.peak. Keep the newer 26.04 kernel and GCC12.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 50
+    env:
+      LC_ALL: C
+      LANG: C
+      GIT_TERMINAL_PROMPT: '0'
+      GIT_LFS_SKIP_SMUDGE: '1'
+      RECOVERY_PIN: f697a169a54f8a1e5abadf93e37665211d5f1512
+      JSONCPP_PIN: 8f65e4b14b9946910e1519231097870b5953b00f
+
+    steps:
+      - name: Check standard hosted runner capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+          uname -r
+          systemctl --version | sed -n '1p'
+          [[ "$(uname -m)" == x86_64 && "$(stat -fc %T /sys/fs/cgroup)" == cgroup2fs ]]
+          [[ $(nproc) -ge 2 ]]
+          df -hT "$RUNNER_TEMP"
+          free -h
+          awk '/^MemAvailable:/{ok=($2 >= 6291456); seen++} END {exit !(seen==1 && ok)}' /proc/meminfo
+          available=$(df -PB1 "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+          # Budget for a bounded one-toolchain archive plus the 8 GiB reserve.
+          [[ "$available" =~ ^[0-9]+$ && "$available" -ge 17179869184 ]]
+          case "$(stat -fc %t "$RUNNER_TEMP")" in ef53|58465342|9123683e|f2f52010) :;; *) echo 'Unreviewed scratch filesystem'; exit 1;; esac
+
+      - name: Install public native host tools (runner only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-12 g++-12 cmake ninja-build ccache bubblewrap dbus-user-session \
+            jq ripgrep libssl-dev zlib1g-dev liblzma-dev libzstd-dev time file
+          /usr/bin/g++-12 --version | sed -n '1p'
+          cmake --version | sed -n '1p'
+          ninja --version
+
+      - name: Fetch only pinned public recovery source and JsonCpp
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/uke-public-native"
+          mkdir -m 700 "$work"
+          fetch_pin() {
+            local path=$1 url=$2 pin=$3
+            git init -q "$path"
+            git -C "$path" fetch --quiet --depth=1 --no-tags "$url" "$pin"
+            git -C "$path" checkout --quiet --detach FETCH_HEAD
+            [[ "$(git -C "$path" rev-parse HEAD)" == "$pin" ]]
+          }
+          fetch_pin "$work" https://github.com/MCC45TR/orangefox_device_xiaomi_uke.git "$RECOVERY_PIN"
+          fetch_pin "$work/src/upstream/orangefox-android16/external/jsoncpp" \
+            https://android.googlesource.com/platform/external/jsoncpp "$JSONCPP_PIN"
+          cd "$work"
+          [[ "$(git hash-object src/device/xiaomi/uke/recoveryctl/CMakeLists.txt)" == 31739dd22dcefac446542a531a5c57bc060de2c2 ]]
+          [[ "$(git hash-object tests/ure/device_profile.cpp)" == 0c04b5da5d5de951960a34f94216d2e76f12546d ]]
+          [[ "$(git hash-object tests/check-platform-arm64.sh)" == e4030843df03e035cf7e72cfe02addcbc1c2b3ab ]]
+          [[ "$(git hash-object manifests/orangefox-android16-uke.lock.xml)" == 4015ef7a8bc5515733016c34d913beabe4b5617e ]]
+          [[ "$(git hash-object scripts/with-host-budget.sh)" == c29e78c7beba8c0bf5cd0b1147d15eb55a17fc00 ]]
+          jq -e --arg pin "$JSONCPP_PIN" '.tools[] | select(.name=="JsonCpp") | .commit==$pin' \
+            src/device/xiaomi/uke/ure-tools.lock.json
+          du -sh "$work"
+          df -hT "$work"
+
+      - name: Check real systemd, isolation, memory and scratch gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/uke-public-native"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          # This is the upstream hosted-runner user service setup, not an override
+          # of its admission or namespace policy.
+          sudo systemctl start "user@$(id -u).service"
+          systemd-run --user --quiet --wait --pipe -p MemoryMax=128M /usr/bin/true
+          bwrap --ro-bind / / --proc /proc -- /usr/bin/true
+          bash scripts/host-budget-policy.sh arm64
+          # Exercise the identical upstream isolation/receipt path with a public
+          # no-op first. The original resource checks and all cgroup counters must
+          # work before any compiler or fixture is allowed to run.
+          if ! bash -x scripts/with-host-budget.sh preflight /usr/bin/true; then
+            echo "The unchanged upstream host-budget wrapper did not admit/complete a no-op."
+            shopt -s nullglob
+            for outcome in build/host-budget/preflight-*/service-outcome.properties; do
+              cat "$outcome"
+            done
+            exit 1
+          fi
+          shopt -s nullglob
+          proof=(build/host-budget/preflight-*/command-status)
+          [[ ${#proof[@]} == 1 && "$(cat "${proof[0]}")" == 0 ]]
+          test -s "${proof[0]%/*}/pids.peak.after"
+          test -s "${proof[0]%/*}/memory.peak.after"
+          printf 'Unmodified wrapper preflight passed.\n'
+          available=$(df -PB1 . | awk 'NR==2 {print $4}')
+          [[ "$available" =~ ^[0-9]+$ && "$available" -ge 8589934592 ]]
+
+      - name: Cross-compile exact Android Bionic ARM64 translation units
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/uke-public-native"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          mkdir -p build
+          cat > build/public-android-objects.sh <<'ARM_BUILD'
+          # Independent, narrower object proof: use the original target flags,
+          # pins and dependency/repeat checks. Do not issue the full upstream
+          # test's native-inputs or release receipt (it requires the AOSP tree).
+          set -euo pipefail
+          umask 077
+          [[ ${UKE_HOST_BUDGET_ACTIVE:-} == 1 ]]
+          component="$PWD"
+          tree="$component/src/upstream/orangefox-android16"
+          record="$component/build/public-android-objects"
+          mkdir -m 700 "$record"
+          bionic_pin=33fcbd9974be3b3b2899a484f8c0cb8dfa2d5e82
+          clang_pin=2d4dcbff7cb42f360f368bacf51cfe711fd1cb0f
+          clang_sha=55d80d777d85327543868817fb836231691eae2e13030ab31a01a769a820bf2f
+          manifest=manifests/orangefox-android16-uke.lock.xml
+          grep -F "name=\"bionic\" remote=\"OrangeFox\" revision=\"$bionic_pin\"" "$manifest"
+          grep -F "name=\"platform/prebuilts/clang/host/linux-x86\" path=\"prebuilts/clang/host/linux-x86\" revision=\"$clang_pin\"" "$manifest"
+          # Fetch exact public Bionic source. No complete Android source tree,
+          # device firmware, vendor files, storage images, or user information.
+          git init -q "$tree/bionic"
+          timeout 300s git -C "$tree/bionic" fetch --depth=1 --no-tags \
+            https://gitlab.com/OrangeFox/bionic.git "$bionic_pin"
+          git -C "$tree/bionic" checkout --quiet --detach FETCH_HEAD
+          [[ "$(git -C "$tree/bionic" rev-parse HEAD)" == "$bionic_pin" ]]
+          # Official Gitiles archive for just the pinned compiler directory.
+          # HTTP HEAD provided no Content-Length, so enforce a streaming size
+          # cap, time bounds, an unpacked-size cap, and an actual disk reserve.
+          available=$(df -PB1 "$record" | awk 'NR==2 {print $4}')
+          [[ "$available" =~ ^[0-9]+$ && "$available" -ge 17179869184 ]]
+          archive="$record/clang-r547379.tar.gz"
+          curl --proto '=https' --proto-redir '=https' --fail --show-error --silent --location \
+            --retry 1 --max-time 600 --max-filesize 6442450944 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/$clang_pin/clang-r547379.tar.gz" \
+            --output "$archive"
+          bytes=$(stat -c %s "$archive")
+          [[ "$bytes" =~ ^[0-9]+$ && "$bytes" -gt 0 && "$bytes" -le 6442450944 ]]
+          printf 'Official selected compiler archive bytes: %s\n' "$bytes"
+          sha256sum "$archive"
+          tar -tvzf "$archive" --numeric-owner > "$record/archive-list.txt"
+          unpacked=$(awk '$1 ~ /^-/ {if($3 !~ /^[0-9]+$/) exit 1; sum += $3; n++} END{if(n<1 || sum<=0 || sum>25769803776) exit 1; printf "%.0f\n",sum}' "$record/archive-list.txt")
+          available=$(df -PB1 "$record" | awk 'NR==2 {print $4}')
+          [[ "$unpacked" =~ ^[0-9]+$ && "$available" =~ ^[0-9]+$ && "$unpacked" -le 25769803776 ]]
+          (( available >= unpacked + 8589934592 ))
+          printf 'Compiler unpacked regular-file bytes: %s; remaining disk bytes before extraction: %s\n' "$unpacked" "$available"
+          toolchain="$tree/prebuilts/clang/host/linux-x86/clang-r547379"
+          mkdir -p "$toolchain"
+          tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$toolchain"
+          compiler="$toolchain/bin/clang++"
+          readelf="$toolchain/bin/llvm-readelf"
+          [[ "$(sha256sum "$compiler" | cut -d' ' -f1)" == "$clang_sha" ]]
+          "$compiler" --version
+          "$readelf" --version
+          grep -F 'based on r547379' "$toolchain/AndroidVersion.txt"
+          # Hash precisely the source project and the unmodified upstream
+          # focused-check script. Header closure is measured separately below.
+          source_hashes() {
+            git ls-files -z src/device/xiaomi/uke/recoveryctl/libuke \
+              tests/check-platform-arm64.sh "$manifest" | LC_ALL=C sort -z | xargs -0 sha256sum --
+          }
+          source_hashes > "$record/sources-before.sha256"
+          flags=(-target aarch64-linux-android10000 -nostdlibinc -std=c++20 -fexceptions -fno-rtti -fPIC
+              -D__ANDROID_RECOVERY__ -D__ANDROID_RAMDISK__ -DANDROID_STRICT
+              -D__LIBC_API__=10000 -D__LIBM_API__=10000 -D__LIBDL_API__=10000
+              -Wall -Wextra -Werror
+              "-ffile-prefix-map=$component=/workspace/recovery" "-fdebug-prefix-map=$component=/workspace/recovery"
+              "-I$component/src/device/xiaomi/uke/recoveryctl/libuke"
+              "-I$tree/external/jsoncpp/include"
+              "-I$toolchain/android_libc++/platform/aarch64/include/c++/v1"
+              "-I$toolchain/include/c++/v1"
+              -isystem "$tree/bionic/libc/include"
+              -isystem "$tree/bionic/libc/kernel/uapi/asm-arm64"
+              -isystem "$tree/bionic/libc/kernel/uapi"
+              -isystem "$tree/bionic/libc/kernel/android/scsi"
+              -isystem "$tree/bionic/libc/kernel/android/uapi")
+          printf '%s\n' "${flags[@]}" > "$record/flags.txt"
+          # Same four units as original tests/check-platform-arm64.sh.
+          units=(platform management preflight diagnostics)
+          dep_headers() {
+            awk '{for(i=1;i<=NF;i++)if($i!="\\" && $i!~/:$/)print $i}' "$@" | LC_ALL=C sort -u
+          }
+          hash_headers() {
+            while IFS= read -r header; do
+              [[ $header =~ ^/[A-Za-z0-9_./+-]+$ && -f $header && ! -L $header ]]
+              sha256sum -- "$header"
+            done < "$record/headers.list"
+          }
+          for unit in "${units[@]}"; do
+            "$compiler" "${flags[@]}" -M -MF "$record/$unit.pre.d" -MT "$record/$unit.o" \
+              "$component/src/device/xiaomi/uke/recoveryctl/libuke/$unit.cpp"
+          done
+          dep_headers "$record"/*.pre.d > "$record/headers.list"
+          [[ -s "$record/headers.list" ]]
+          hash_headers > "$record/headers-before.sha256"
+          for unit in "${units[@]}"; do
+            "$compiler" "${flags[@]}" -MD -MF "$record/$unit.d" -c \
+              "$component/src/device/xiaomi/uke/recoveryctl/libuke/$unit.cpp" -o "$record/$unit.o"
+            "$readelf" -h "$record/$unit.o" > "$record/$unit.elf.txt"
+            grep -E 'Machine:.*AArch64' "$record/$unit.elf.txt"
+            grep -E 'Type:.*REL' "$record/$unit.elf.txt"
+          done
+          dep_headers "$record"/{platform,management,preflight,diagnostics}.d > "$record/headers-compiled.list"
+          cmp "$record/headers.list" "$record/headers-compiled.list"
+          hash_headers > "$record/headers-after.sha256"
+          cmp "$record/headers-before.sha256" "$record/headers-after.sha256"
+          for unit in "${units[@]}"; do
+            "$compiler" "${flags[@]}" -c "$component/src/device/xiaomi/uke/recoveryctl/libuke/$unit.cpp" \
+              -o "$record/$unit.repeat.o"
+            cmp "$record/$unit.o" "$record/$unit.repeat.o"
+          done
+          hash_headers > "$record/headers-repeat.sha256"
+          cmp "$record/headers-before.sha256" "$record/headers-repeat.sha256"
+          source_hashes > "$record/sources-after.sha256"
+          cmp "$record/sources-before.sha256" "$record/sources-after.sha256"
+          [[ "$(sha256sum "$compiler" | cut -d' ' -f1)" == "$clang_sha" ]]
+          git -C "$tree/bionic" diff --exit-code -- .
+          git -C "$tree/external/jsoncpp" diff --exit-code -- .
+          sha256sum "$record"/{platform,management,preflight,diagnostics}.o
+          printf 'Exact consumed header paths: '
+          wc -l < "$record/headers.list"
+          sha256sum "$record"/{sources-before,headers-before}.sha256 "$record/flags.txt"
+          printf '%s\n' 'PASS four Android/Bionic ARM64 relocatable object builds with exact compiler pin, source and header identity, repeated byte-identical outputs; not linked Android or recovery.'
+          ARM_BUILD
+          # Same official arm64 memory and scratch mode as upstream's
+          # tests/check-platform-arm64.sh; no policy substitutions.
+          bash scripts/with-host-budget.sh arm64 bash build/public-android-objects.sh
+          shopt -s nullglob
+          receipts=(build/host-budget/arm64-*/command-status)
+          [[ ${#receipts[@]} == 1 && "$(cat "${receipts[0]}")" == 0 ]]
+          directory=${receipts[0]%/*}
+          jq '{mode,admitted,memory_max_mib,compile_jobs}' "$directory/admitted-policy.json"
+          cat "$directory/memory.events.before" "$directory/memory.events.after"
+          printf 'Cgroup peak bytes: '
+          cat "$directory/memory.peak.after"
+          git diff --exit-code -- .
+          df -hT .
+          {
+            echo '## Passed: exact Android/Bionic ARM64 object compilation'
+            echo
+            echo '- Four translation units, official locked compiler/Bionic/JsonCpp, unchanged flag contract.'
+            echo '- Identical dependency header sets, source/header hashes, and repeat object bytes.'
+            echo '- Independent focused object evidence only, not the full-tree upstream release receipt.'
+            echo '- No kernel, linked Android executable, recovery ramdisk/image, CN firmware, hardware boot, or private data validated or uploaded.'
+          } >> "$GITHUB_STEP_SUMMARY"

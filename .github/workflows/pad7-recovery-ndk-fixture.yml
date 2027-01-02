@@ -181,8 +181,14 @@ jobs:
           # Deliberately do not include tests/ure/profile-android-mocks. The
           # upstream TEST translation unit alone mocks property values, never
           # descriptor identity, statx, admission decisions or device access.
-          target=(--target=aarch64-linux-android36 -ffunction-sections -fdata-sections
+          target=(--target=aarch64-linux-android35 -ffunction-sections -fdata-sections
               "-ffile-prefix-map=$component=/workspace/recovery")
+          jq -e '.max == 35' "$ndk/meta/platforms.json"
+          for name in crtbegin_static.o crtend_android.o libc.a libc++.a; do
+            present=$("$cxx" "${target[@]}" -print-file-name="$name")
+            printf '%s -> %s\n' "$name" "$present"
+            [[ -f $present && $(realpath "$present") == "$toolchain/sysroot/"* ]]
+          done
           common=("${target[@]}" -std=c++20 -fexceptions -fno-rtti -Wall -Wextra -Werror
               -D__ANDROID_RECOVERY__ -D__ANDROID_RAMDISK__ -DANDROID_STRICT
               "-I$code" -isystem "$json/include" -isystem "$ssl")

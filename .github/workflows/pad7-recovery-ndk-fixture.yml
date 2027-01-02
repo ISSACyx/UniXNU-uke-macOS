@@ -1,0 +1,292 @@
+name: Recovery Android NDK AArch64 refusal fixture
+
+on:
+  push:
+    branches: [pad7-recovery-ndk-fixture]
+    paths:
+      - '.github/workflows/pad7-recovery-ndk-fixture.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pad7-recovery-ndk-fixture
+  cancel-in-progress: false
+
+jobs:
+  android-ndk-refusal:
+    if: github.ref == 'refs/heads/pad7-recovery-ndk-fixture' && github.repository == 'ISSACyx/UniXNU-uke-macOS' && github.event.repository.private == false
+    # Ubuntu 22.04 has a 6.8 runner kernel; the unmodified host wrapper requires
+    # cgroup counters including pids.peak. Keep the newer 26.04 kernel and GCC12.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 50
+    env:
+      LC_ALL: C
+      LANG: C
+      GIT_TERMINAL_PROMPT: '0'
+      GIT_LFS_SKIP_SMUDGE: '1'
+      RECOVERY_PIN: f697a169a54f8a1e5abadf93e37665211d5f1512
+      JSONCPP_PIN: 8f65e4b14b9946910e1519231097870b5953b00f
+
+    steps:
+      - name: Check standard hosted runner capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+          uname -r
+          systemctl --version | sed -n '1p'
+          [[ "$(uname -m)" == x86_64 && "$(stat -fc %T /sys/fs/cgroup)" == cgroup2fs ]]
+          [[ $(nproc) -ge 2 ]]
+          df -hT "$RUNNER_TEMP"
+          free -h
+          awk '/^MemAvailable:/{ok=($2 >= 6291456); seen++} END {exit !(seen==1 && ok)}' /proc/meminfo
+          available=$(df -PB1 "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+          [[ "$available" =~ ^[0-9]+$ && "$available" -ge 8589934592 ]]
+          case "$(stat -fc %t "$RUNNER_TEMP")" in ef53|58465342|9123683e|f2f52010) :;; *) echo 'Unreviewed scratch filesystem'; exit 1;; esac
+
+      - name: Verify preinstalled NDK and install public host emulator/tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-12 g++-12 cmake ninja-build ccache bubblewrap dbus-user-session qemu-user \
+            jq ripgrep libssl-dev zlib1g-dev liblzma-dev libzstd-dev time file
+          /usr/bin/g++-12 --version | sed -n '1p'
+          cmake --version | sed -n '1p'
+          ninja --version
+          qemu-aarch64 --version | sed -n '1p'
+
+      - name: Fetch only pinned public recovery source and JsonCpp
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/uke-public-native"
+          mkdir -m 700 "$work"
+          fetch_pin() {
+            local path=$1 url=$2 pin=$3
+            git init -q "$path"
+            git -C "$path" fetch --quiet --depth=1 --no-tags "$url" "$pin"
+            git -C "$path" checkout --quiet --detach FETCH_HEAD
+            [[ "$(git -C "$path" rev-parse HEAD)" == "$pin" ]]
+          }
+          fetch_pin "$work" https://github.com/MCC45TR/orangefox_device_xiaomi_uke.git "$RECOVERY_PIN"
+          fetch_pin "$work/src/upstream/orangefox-android16/external/jsoncpp" \
+            https://android.googlesource.com/platform/external/jsoncpp "$JSONCPP_PIN"
+          cd "$work"
+          [[ "$(git hash-object src/device/xiaomi/uke/recoveryctl/CMakeLists.txt)" == 31739dd22dcefac446542a531a5c57bc060de2c2 ]]
+          [[ "$(git hash-object tests/ure/device_profile_android.cpp)" == f5a3310c3793b6bdec308e192a9916463a0a77d2 ]]
+          [[ "$(git hash-object src/device/xiaomi/uke/recoveryctl/libuke/core.cpp)" == 5e327fdcb20d132a20b840c3345f8d1afa67ad37 ]]
+          [[ "$(git hash-object src/device/xiaomi/uke/recoveryctl/libuke/tree.cpp)" == be3ebc3ee19d377c68f6faa79a21853674cfc7a9 ]]
+          [[ "$(git hash-object src/device/xiaomi/uke/recoveryctl/libuke/device_profile.cpp)" == fbcb57878ae50386a8e6032be48f2a960aa00ff1 ]]
+          [[ "$(git hash-object manifests/orangefox-android16-uke.lock.xml)" == 4015ef7a8bc5515733016c34d913beabe4b5617e ]]
+          [[ "$(git hash-object scripts/with-host-budget.sh)" == c29e78c7beba8c0bf5cd0b1147d15eb55a17fc00 ]]
+          jq -e --arg pin "$JSONCPP_PIN" '.tools[] | select(.name=="JsonCpp") | .commit==$pin' \
+            src/device/xiaomi/uke/ure-tools.lock.json
+          du -sh "$work"
+          df -hT "$work"
+
+      - name: Check real systemd, isolation, memory and scratch gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/uke-public-native"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          # This is the upstream hosted-runner user service setup, not an override
+          # of its admission or namespace policy.
+          sudo systemctl start "user@$(id -u).service"
+          systemd-run --user --quiet --wait --pipe -p MemoryMax=128M /usr/bin/true
+          bwrap --ro-bind / / --proc /proc -- /usr/bin/true
+          bash scripts/host-budget-policy.sh arm64
+          # Exercise the identical upstream isolation/receipt path with a public
+          # no-op first. The original resource checks and all cgroup counters must
+          # work before any compiler or fixture is allowed to run.
+          if ! bash -x scripts/with-host-budget.sh preflight /usr/bin/true; then
+            echo "The unchanged upstream host-budget wrapper did not admit/complete a no-op."
+            shopt -s nullglob
+            for outcome in build/host-budget/preflight-*/service-outcome.properties; do
+              cat "$outcome"
+            done
+            exit 1
+          fi
+          shopt -s nullglob
+          proof=(build/host-budget/preflight-*/command-status)
+          [[ ${#proof[@]} == 1 && "$(cat "${proof[0]}")" == 0 ]]
+          test -s "${proof[0]%/*}/pids.peak.after"
+          test -s "${proof[0]%/*}/memory.peak.after"
+          printf 'Unmodified wrapper preflight passed.\n'
+          available=$(df -PB1 . | awk 'NR==2 {print $4}')
+          [[ "$available" =~ ^[0-9]+$ && "$available" -ge 8589934592 ]]
+
+      - name: Link and run original denial fixture on real Android NDK Bionic AArch64
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/uke-public-native"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          mkdir -p build
+          cat > build/public-ndk-refusal.sh <<'NDK_BUILD'
+          set -euo pipefail
+          umask 077
+          [[ ${UKE_HOST_BUDGET_ACTIVE:-} == 1 ]]
+          component="$PWD"
+          record="$component/build/public-ndk-refusal"
+          mkdir -m 700 "$record"
+          # Official runner-image NDK, pinned side-by-side revision rather than
+          # its floating default. This independent public-API exercise is not
+          # the platform Soong compiler or a shipping recovery.
+          ndk=/usr/local/lib/android/sdk/ndk/29.0.14206865
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
+          cxx="$toolchain/bin/clang++"
+          reader="$toolchain/bin/llvm-readelf"
+          nm="$toolchain/bin/llvm-nm"
+          [[ -x "$cxx" && -x "$reader" && -x "$nm" ]]
+          grep -Eq '^Pkg.Revision[[:space:]]*=[[:space:]]*29\.0\.14206865[[:space:]]*$' "$ndk/source.properties"
+          cat "$ndk/source.properties"
+          "$cxx" --version
+          sha256sum "$cxx" "$ndk/source.properties" > "$record/ndk-before.sha256"
+          cat "$record/ndk-before.sha256"
+          # Exact AOSP BoringSSL header subtree only; the narrow fixture
+          # never calls hashing/crypto. We do not stub unresolved symbols.
+          boringssl_pin=ecc1358826150d6a1851c517c325b0e6c0e1b8be
+          ssl_tree=ea5fd26028dc964e2a13578d51a7e65818352d53
+          manifest=manifests/orangefox-android16-uke.lock.xml
+          grep -F "name=\"platform/external/boringssl\" path=\"external/boringssl\" revision=\"$boringssl_pin\"" "$manifest"
+          ssl="$record/boringssl-include"
+          mkdir "$ssl"
+          curl --proto '=https' --proto-redir '=https' --fail --show-error --silent --location \
+            --max-time 60 --max-filesize 16777216 \
+            "https://android.googlesource.com/platform/external/boringssl/+archive/$boringssl_pin/src/include.tar.gz" \
+            --output "$record/headers.tar.gz"
+          stat -c 'Pinned public header archive bytes: %s' "$record/headers.tar.gz"
+          tar --numeric-owner -tvzf "$record/headers.tar.gz" > "$record/header-list.txt"
+          awk '$1 ~ /^-/ {if($3 !~ /^[0-9]+$/)exit 1; s+=$3; n++} END{if(n<1 || s>67108864)exit 1; printf "Header files: %d, bytes: %.0f\n",n,s}' "$record/header-list.txt"
+          tar --no-same-owner --no-same-permissions -xzf "$record/headers.tar.gz" -C "$ssl"
+          git -C "$ssl" init -q
+          git -C "$ssl" add -A
+          [[ "$(git -C "$ssl" write-tree)" == "$ssl_tree" ]]
+          [[ -f "$ssl/openssl/evp.h" && -f "$ssl/openssl/crypto.h" ]]
+          printf 'Verified exact BoringSSL include tree %s\n' "$ssl_tree"
+          code="$component/src/device/xiaomi/uke/recoveryctl/libuke"
+          json="$component/src/upstream/orangefox-android16/external/jsoncpp"
+          source_hashes() {
+            git ls-files -z src/device/xiaomi/uke/recoveryctl/libuke \
+              tests/ure/device_profile_android.cpp "$manifest" | LC_ALL=C sort -z | xargs -0 sha256sum --
+          }
+          source_hashes > "$record/source-before.sha256"
+          # The target compiler supplies __ANDROID__ and real Bionic headers.
+          # Deliberately do not include tests/ure/profile-android-mocks. The
+          # upstream TEST translation unit alone mocks property values, never
+          # descriptor identity, statx, admission decisions or device access.
+          target=(--target=aarch64-linux-android36 -ffunction-sections -fdata-sections
+              "-ffile-prefix-map=$component=/workspace/recovery")
+          common=("${target[@]}" -std=c++20 -fexceptions -fno-rtti -Wall -Wextra -Werror
+              -D__ANDROID_RECOVERY__ -D__ANDROID_RAMDISK__ -DANDROID_STRICT
+              "-I$code" -isystem "$json/include" -isystem "$ssl")
+          json_flags=("${target[@]}" -std=c++17 -DJSON_USE_EXCEPTION=0 -DJSONCPP_NO_LOCALE_SUPPORT
+              -Wall -Werror -Wno-implicit-fallthrough "-I$json/include" "-I$json/src/lib_json")
+          "$cxx" "${target[@]}" -dM -E -x c++ /dev/null > "$record/target-macros.txt"
+          grep -E '^#define __ANDROID__ 1$' "$record/target-macros.txt"
+          grep -E '^#define __aarch64__ 1$' "$record/target-macros.txt"
+          printf '%s\n' "${common[@]}" > "$record/flags.txt"
+          build_fixture() {
+            local output=$1 unit
+            mkdir "$output"
+            for unit in json_reader json_value json_writer; do
+              "$cxx" "${json_flags[@]}" -c "$json/src/lib_json/$unit.cpp" -o "$output/$unit.o"
+            done
+            for unit in core tree device_profile; do
+              "$cxx" "${common[@]}" -c "$code/$unit.cpp" -o "$output/$unit.o"
+            done
+            "$cxx" "${common[@]}" -c "$component/tests/ure/device_profile_android.cpp" \
+              -o "$output/device_profile_android.o"
+            # Link only the reachable functions for this original read-only
+            # denial fixture, like the upstream fixture's section GC. Do not
+            # produce or run the recovery CLI or a shipping payload.
+            "$cxx" "${target[@]}" -static -static-libstdc++ -Wl,--gc-sections,--no-undefined \
+              -Wl,-Map,"$output/link.map" "$output"/{core,tree,device_profile,device_profile_android,json_reader,json_value,json_writer}.o \
+              -o "$output/ure-android-ndk-refusal"
+            test -s "$output/ure-android-ndk-refusal"
+            "$reader" -h "$output/ure-android-ndk-refusal" > "$output/elf-header.txt"
+            grep -E 'Machine:.*AArch64' "$output/elf-header.txt"
+            "$reader" -l "$output/ure-android-ndk-refusal" > "$output/elf-segments.txt"
+            "$reader" -d "$output/ure-android-ndk-refusal" > "$output/elf-dynamic.txt"
+            if grep -q INTERP "$output/elf-segments.txt" || grep -q NEEDED "$output/elf-dynamic.txt"; then
+              echo "Refused: fixture is not a self-contained static executable."; exit 1
+            fi
+            # Map proves real NDK libc, rather than a GNU/Linux executable.
+            grep -E '/sysroot/usr/lib/aarch64-linux-android(/[0-9]+)?/libc\.a\(' "$output/link.map" > /dev/null
+            "$reader" -n "$output/ure-android-ndk-refusal" > "$output/elf-notes.txt"
+            cat "$output/elf-notes.txt"
+            "$nm" -C --defined-only "$output/ure-android-ndk-refusal" > "$output/symbols.txt"
+            grep -F 'ure::device_profile_admission_status(' "$output/symbols.txt"
+            grep -F 'ure::device_profile_compare_fixture(' "$output/symbols.txt"
+            grep -F 'ure::descriptor_identity(' "$output/symbols.txt"
+            # Refuse if the linker retained any tree write, device command,
+            # or managed backup/restore implementation. The fixture is read-only.
+            if grep -E 'ure::(backup_tree_(plan|capture|restore)|Root::atomic_save|Root::save_record|run_tool)\(' "$output/symbols.txt"; then
+              echo "Refused: fixture contains a retained write or tool-execution function."; exit 1
+            fi
+            printf '%s\n' "NDK linked original read-only refusal fixture: $output"
+          }
+          build_fixture "$record/first"
+          build_fixture "$record/repeat"
+          for unit in core tree device_profile device_profile_android json_reader json_value json_writer; do
+            cmp "$record/first/$unit.o" "$record/repeat/$unit.o"
+          done
+          exe="$record/first/ure-android-ndk-refusal"
+          cmp "$exe" "$record/repeat/ure-android-ndk-refusal"
+          sha256sum "$exe" "$record/repeat/ure-android-ndk-refusal"
+          printf '%s\n' 'Two independent object/link outputs are byte-identical.'
+          # QEMU Linux user-mode runs the statically linked Android/Bionic
+          # AArch64 program. No actual Android device or block image is attached.
+          # The original fixture asserts four mock identities are denied and
+          # imports refuse before data access. Keep and check its real output.
+          for attempt in first repeat; do
+            log="$record/$attempt/runtime.log"
+            trace="$record/$attempt/syscall.log"
+            if ! timeout 60s qemu-aarch64 -strace "$record/$attempt/ure-android-ndk-refusal" > "$log" 2> "$trace"; then
+              cat "$log" "$trace"
+              exit 1
+            fi
+            cat "$log"
+            grep -F 'PASS Android policy refuses imported declarations and synthetic accepted properties' "$log"
+            # The source checks only synthetic declarations, mocked properties
+            # and the current root descriptor. A real block/device action would
+            # be out of scope. No fake syscall or proc snapshot is supplied.
+            if grep -E '(/dev/block/|/dev/sd[a-z]|/dev/nvme|[[:space:]](mount|umount2|reboot)\()' "$trace"; then
+              echo "Refused: out-of-scope device or mutation syscall observed."; exit 1
+            fi
+          done
+          cmp "$record/first/runtime.log" "$record/repeat/runtime.log"
+          source_hashes > "$record/source-after.sha256"
+          cmp "$record/source-before.sha256" "$record/source-after.sha256"
+          sha256sum "$cxx" "$ndk/source.properties" > "$record/ndk-after.sha256"
+          cmp "$record/ndk-before.sha256" "$record/ndk-after.sha256"
+          git -C "$ssl" diff --exit-code
+          [[ "$(git -C "$ssl" write-tree)" == "$ssl_tree" ]]
+          git -C "$json" diff --exit-code
+          echo 'PASS original read-only refusal fixture, statically linked Android NDK/Bionic AArch64 executable, repeated byte-identical link and emulated runtime; not a shipping recovery.'
+          NDK_BUILD
+          bash scripts/with-host-budget.sh arm64 bash build/public-ndk-refusal.sh
+          shopt -s nullglob
+          receipts=(build/host-budget/arm64-*/command-status)
+          [[ ${#receipts[@]} == 1 && "$(cat "${receipts[0]}")" == 0 ]]
+          directory=${receipts[0]%/*}
+          jq '{mode,admitted,memory_max_mib,compile_jobs}' "$directory/admitted-policy.json"
+          cat "$directory/memory.events.before" "$directory/memory.events.after"
+          printf 'Cgroup peak bytes: '
+          cat "$directory/memory.peak.after"
+          git diff --exit-code -- .
+          df -hT .
+          {
+            echo '## Passed: independent Android NDK/Bionic AArch64 read-only refusal fixture'
+            echo '- Official runner NDK revision 29.0.14206865, pinned original sources and header tree.'
+            echo '- Static Android-target executable and two byte-identical builds; QEMU user-mode runtime passed twice.'
+            echo '- Original synthetic/mock identity refusal fixture only; no real Android system/property service.'
+            echo '- Not the Soong-produced shipping recovery, dedicated Vold/KeyStore Binder/TEE link, real decryption, device acceptance or firmware test.'
+            echo '- No executable, recovery image, private data, physical device or block image uploaded or accessed.'
+          } >> "$GITHUB_STEP_SUMMARY"

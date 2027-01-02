@@ -1,0 +1,195 @@
+name: Recovery ARM64 native Linux synthetic checks
+
+on:
+  push:
+    branches: [pad7-recovery-arm64-ci]
+    paths:
+      - '.github/workflows/pad7-recovery-arm64-native.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pad7-recovery-arm64-native
+  cancel-in-progress: false
+
+jobs:
+  arm64-linux-synthetic:
+    if: github.ref == 'refs/heads/pad7-recovery-arm64-ci' && github.repository == 'ISSACyx/UniXNU-uke-macOS' && github.event.repository.private == false
+    # Ubuntu 22.04 has a 6.8 runner kernel; the unmodified host wrapper requires
+    # cgroup counters including pids.peak. Keep the newer 26.04 kernel and GCC12.
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 50
+    env:
+      LC_ALL: C
+      LANG: C
+      GIT_TERMINAL_PROMPT: '0'
+      GIT_LFS_SKIP_SMUDGE: '1'
+      RECOVERY_PIN: f697a169a54f8a1e5abadf93e37665211d5f1512
+      JSONCPP_PIN: 8f65e4b14b9946910e1519231097870b5953b00f
+
+    steps:
+      - name: Check standard hosted runner capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+          uname -r
+          systemctl --version | sed -n '1p'
+          [[ "$(uname -m)" == aarch64 && "$(stat -fc %T /sys/fs/cgroup)" == cgroup2fs ]]
+          [[ $(nproc) -ge 2 ]]
+          df -hT "$RUNNER_TEMP"
+          free -h
+          awk '/^MemAvailable:/{ok=($2 >= 6291456); seen++} END {exit !(seen==1 && ok)}' /proc/meminfo
+          available=$(df -PB1 "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+          [[ "$available" =~ ^[0-9]+$ && "$available" -ge 8589934592 ]]
+          case "$(stat -fc %t "$RUNNER_TEMP")" in ef53|58465342|9123683e|f2f52010) :;; *) echo 'Unreviewed scratch filesystem'; exit 1;; esac
+
+      - name: Install public native host tools (runner only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-12 g++-12 cmake ninja-build ccache bubblewrap dbus-user-session \
+            jq ripgrep libssl-dev zlib1g-dev liblzma-dev libzstd-dev time file
+          /usr/bin/g++-12 --version | sed -n '1p'
+          cmake --version | sed -n '1p'
+          ninja --version
+
+      - name: Fetch only pinned public recovery source and JsonCpp
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/uke-public-native"
+          mkdir -m 700 "$work"
+          fetch_pin() {
+            local path=$1 url=$2 pin=$3
+            git init -q "$path"
+            git -C "$path" fetch --quiet --depth=1 --no-tags "$url" "$pin"
+            git -C "$path" checkout --quiet --detach FETCH_HEAD
+            [[ "$(git -C "$path" rev-parse HEAD)" == "$pin" ]]
+          }
+          fetch_pin "$work" https://github.com/MCC45TR/orangefox_device_xiaomi_uke.git "$RECOVERY_PIN"
+          fetch_pin "$work/src/upstream/orangefox-android16/external/jsoncpp" \
+            https://android.googlesource.com/platform/external/jsoncpp "$JSONCPP_PIN"
+          cd "$work"
+          [[ "$(git hash-object src/device/xiaomi/uke/recoveryctl/CMakeLists.txt)" == 31739dd22dcefac446542a531a5c57bc060de2c2 ]]
+          [[ "$(git hash-object tests/ure/device_profile.cpp)" == 0c04b5da5d5de951960a34f94216d2e76f12546d ]]
+          [[ "$(git hash-object tests/ure/tree.cpp)" == e0fa0114e9ba430bcd4b9229274744fecf55363b ]]
+          [[ "$(git hash-object tests/ure/device_profile_android.cpp)" == f5a3310c3793b6bdec308e192a9916463a0a77d2 ]]
+          [[ "$(git hash-object tests/ure/profile-android-mocks/sys/system_properties.h)" == e04157fc28bbd9ac3f8e284b9305746ccf0bd1c8 ]]
+          [[ "$(git hash-object scripts/with-host-budget.sh)" == c29e78c7beba8c0bf5cd0b1147d15eb55a17fc00 ]]
+          jq -e --arg pin "$JSONCPP_PIN" '.tools[] | select(.name=="JsonCpp") | .commit==$pin' \
+            src/device/xiaomi/uke/ure-tools.lock.json
+          du -sh "$work"
+          df -hT "$work"
+
+      - name: Check real systemd, isolation, memory and scratch gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/uke-public-native"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          # This is the upstream hosted-runner user service setup, not an override
+          # of its admission or namespace policy.
+          sudo systemctl start "user@$(id -u).service"
+          systemd-run --user --quiet --wait --pipe -p MemoryMax=128M /usr/bin/true
+          bwrap --ro-bind / / --proc /proc -- /usr/bin/true
+          bash scripts/host-budget-policy.sh native
+          # Exercise the identical upstream isolation/receipt path with a public
+          # no-op first. The original resource checks and all cgroup counters must
+          # work before any compiler or fixture is allowed to run.
+          if ! bash -x scripts/with-host-budget.sh preflight /usr/bin/true; then
+            echo "The unchanged upstream host-budget wrapper did not admit/complete a no-op."
+            shopt -s nullglob
+            for outcome in build/host-budget/preflight-*/service-outcome.properties; do
+              cat "$outcome"
+            done
+            exit 1
+          fi
+          shopt -s nullglob
+          proof=(build/host-budget/preflight-*/command-status)
+          [[ ${#proof[@]} == 1 && "$(cat "${proof[0]}")" == 0 ]]
+          test -s "${proof[0]%/*}/pids.peak.after"
+          test -s "${proof[0]%/*}/memory.peak.after"
+          printf 'Unmodified wrapper preflight passed.\n'
+          available=$(df -PB1 . | awk 'NR==2 {print $4}')
+          [[ "$available" =~ ^[0-9]+$ && "$available" -ge 8589934592 ]]
+
+      - name: Build native AArch64 GNU Linux library and run synthetic fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/uke-public-native"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          # Keep the author's actual host-budget service, cgroup, scratch and
+          # zero-OOM completion checks. Only native CMake targets are selected.
+          mkdir -p build
+          cat > build/public-native-command.sh <<'HOST_BUILD'
+          set -euo pipefail
+          [[ ${UKE_HOST_BUDGET_ACTIVE:-} == 1 ]]
+          jobs=$(bash scripts/host-budget-policy.sh --compile-jobs 4 "$UKE_HOST_JOBS")
+          source_dir="$PWD/src/device/xiaomi/uke/recoveryctl"
+          json_source="$PWD/src/upstream/orangefox-android16/external/jsoncpp"
+          output="$PWD/build/ure-host"
+          cmake -S "$source_dir" -B "$output" -G Ninja \
+            -DBUILD_TESTING=OFF -DUKE_JSONCPP_SOURCE="$json_source" \
+            -DCMAKE_C_COMPILER=/usr/bin/gcc-12 -DCMAKE_CXX_COMPILER=/usr/bin/g++-12 \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$PWD/scripts/host-ccache.sh"
+          cmake --build "$output" --parallel "$jobs" --target uke-recovery uke-recoveryctl
+          # Compile upstream synthetic fixtures. The full CTest suite
+          # requires the complete Android source tree, so it is not configured.
+          /usr/bin/g++-12 -std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+            -I "$source_dir/libuke" -isystem "$json_source/include" \
+            tests/ure/device_profile.cpp "$output/libuke-recovery.a" "$output/libuke-jsoncpp.a" \
+            -lcrypto -lz -llzma -lzstd -pthread -o "$output/uke-device-profile-fixture"
+          timeout 30s bash tests/with-operation-coordinator.sh "$output" "$output/uke-device-profile-fixture"
+          /usr/bin/g++-12 -std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+            -I "$source_dir/libuke" -isystem "$json_source/include" \
+            tests/ure/tree.cpp "$output/libuke-recovery.a" "$output/libuke-jsoncpp.a" \
+            -lcrypto -lz -llzma -lzstd -pthread -o "$output/uke-tree-fixture"
+          # Upstream tree fixture creates and removes only unique mkdtemp
+          # directories within the wrapper-owned disk-backed /tmp scope.
+          timeout 180s bash tests/with-operation-coordinator.sh "$output" "$output/uke-tree-fixture"
+          # Upstream shipping-policy HOST ABI fixture: builds only the Android
+          # policy source with its public mock property header on an ARM64 Linux
+          # VM. It must reject imported declarations; never a live Android test.
+          /usr/bin/g++-12 -std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+            -D__ANDROID__ -I "$source_dir/libuke" -I tests/ure/profile-android-mocks \
+            -isystem "$json_source/include" tests/ure/device_profile_android.cpp \
+            "$source_dir/libuke/device_profile.cpp" "$output/libuke-recovery.a" "$output/libuke-jsoncpp.a" \
+            -lcrypto -lz -llzma -lzstd -pthread -o "$output/uke-android-policy-host-fixture"
+          timeout 30s bash tests/with-operation-coordinator.sh "$output" "$output/uke-android-policy-host-fixture"
+          for exe in uke-recoveryctl uke-device-profile-fixture uke-tree-fixture uke-android-policy-host-fixture; do
+            file "$output/$exe"
+            readelf -h "$output/$exe" | grep -E 'Machine:.*AArch64'
+          done
+          # Neither the host CLI nor any compiler binary is exported.
+          test -s "$output/libuke-recovery.a"
+          HOST_BUILD
+          bash scripts/with-host-budget.sh native bash build/public-native-command.sh
+          shopt -s nullglob
+          receipts=(build/host-budget/native-*/command-status)
+          [[ ${#receipts[@]} == 1 && "$(cat "${receipts[0]}")" == 0 ]]
+          directory=${receipts[0]%/*}
+          jq '{mode,admitted,memory_max_mib,compile_jobs}' "$directory/admitted-policy.json"
+          echo "Cgroup event counters before/after:"
+          cat "$directory/memory.events.before" "$directory/memory.events.after"
+          printf 'Cgroup peak bytes: '
+          cat "$directory/memory.peak.after"
+          git diff --exit-code -- .
+          df -hT .
+          {
+            echo '## Passed: native AArch64 GNU/Linux compilation, profile and backup/restore fixtures'
+            echo
+            echo "- Recovery source: $RECOVERY_PIN"
+            echo "- JsonCpp source: $JSONCPP_PIN"
+            echo '- This is native ARM64 GNU/Linux execution, not Android/Bionic runtime execution.'
+            echo '- No Android recovery image or executable was uploaded.'
+            echo '- Synthetic file-tree capture, byte/metadata verification, restore and corrupt-backup refusal passed.'
+            echo '- Android shipping-policy host ABI refusal fixture passed with its public mock properties.'
+            echo '- No device, live profile, CN firmware, hardware boot, encrypted Android data, or user data validated.'
+          } >> "$GITHUB_STEP_SUMMARY"
